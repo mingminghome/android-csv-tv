@@ -136,10 +136,17 @@ class DynamicLoadControl(
             parameters.playbackSpeed
         )
         val overrideUs = resumeOverrideUs
-        val targetUs = when {
+        var targetUs = when {
             overrideUs != C.TIME_UNSET -> overrideUs
             parameters.rebuffering -> rebufferUs
             else -> playbackUs
+        }
+        if (overrideUs == C.TIME_UNSET &&
+            !parameters.rebuffering &&
+            parameters.targetLiveOffsetUs != C.TIME_UNSET &&
+            parameters.targetLiveOffsetUs > 0L
+        ) {
+            targetUs = min(targetUs, max(500_000L, parameters.targetLiveOffsetUs / 2))
         }
         val start = targetUs <= 0L || bufferedUs >= targetUs
         if (start && overrideUs != C.TIME_UNSET) {

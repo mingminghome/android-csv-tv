@@ -170,6 +170,68 @@ object WebViewDisplayPolicy {
     """.trimIndent()
 
     /**
+     * True only when the focused DOM element accepts keyboard text entry.
+     * Video player scrub bars (`<input type="range">`), toggles (`checkbox`, `radio`),
+     * and button inputs must not make the WebView focusable or steal D-pad focus.
+     */
+    fun isActiveElementTextEditableJs(): String = """
+        (function() {
+            var el = document.activeElement;
+            if (!el) return false;
+            if (el.disabled || el.readOnly) return false;
+            if (el.isContentEditable) return true;
+            var tag = (el.tagName || '').toUpperCase();
+            if (tag === 'TEXTAREA') return true;
+            if (tag === 'INPUT') {
+                var type = (el.getAttribute('type') || el.type || 'text').toLowerCase().trim();
+                var nonText = [
+                    'button', 'checkbox', 'color', 'file', 'hidden',
+                    'image', 'radio', 'range', 'reset', 'submit'
+                ];
+                return nonText.indexOf(type) === -1;
+            }
+            return false;
+        })()
+    """.trimIndent()
+
+    /** Exit document fullscreen (and same-origin iframes) so player chrome stays in sync. */
+    fun exitDocumentFullscreenJs(): String = """
+        (function() {
+            function exitDoc(doc) {
+                try {
+                    if (!doc) return;
+                    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+                        if (doc.exitFullscreen) doc.exitFullscreen();
+                        else if (doc.webkitExitFullscreen) doc.webkitExitFullscreen();
+                    }
+                } catch (e) {}
+            }
+            exitDoc(document);
+            try {
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    try { exitDoc(iframes[i].contentDocument); } catch (e2) {}
+                }
+            } catch (e) {}
+        })();
+    """.trimIndent()
+
+    /** Extract `scheme://host[:port]` origin for stream handoff headers. */
+    fun extractOrigin(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        return try {
+            val uri = java.net.URI(url.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = uri.host ?: return null
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            "$scheme://$host$port"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Scroll the element under the pointer, then the document, then the
      * largest remaining scroller. Returns true if anything moved.
      */

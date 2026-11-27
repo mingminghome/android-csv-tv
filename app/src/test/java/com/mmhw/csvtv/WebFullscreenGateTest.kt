@@ -91,4 +91,19 @@ class WebFullscreenGateTest {
         gate.onUserExitedFullscreen()
         assertFalse(gate.shouldAcceptSiteFullscreenRequest())
     }
+
+    @Test
+    fun afterHandoffFailedForSite_pageClicksStayLockedUntilNewPageOrExplicitRequest() {
+        gate.onHandoffFailedForSite()
+        assertTrue(gate.lockedUntilNewPage)
+        assertFalse(gate.shouldAcceptSiteFullscreenRequest())
+
+        now += WebFullscreenGate.HIDE_COOLDOWN_MS + 1_000
+        gate.onUserPageClick()
+        assertFalse(gate.shouldAcceptSiteFullscreenRequest())
+
+        gate.onNavigatedToNewPage()
+        assertFalse(gate.lockedUntilNewPage)
+        assertTrue(gate.shouldAcceptSiteFullscreenRequest())
+    }
 }

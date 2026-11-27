@@ -82,6 +82,8 @@ class PipController(
         model = PipPolicy.Model()
     }
 
+    fun isOnStage(fragment: Fragment): Boolean = stage === fragment
+
     /**
      * @return false when both slots are full, or state is already saved.
      * A true result may still be waiting on Replace / Play in the corner.
@@ -125,13 +127,14 @@ class PipController(
      * Native handoff hides the page and puts the player on the stage.
      * The page is not the corner unless the user minimizes.
      */
-    /** @return false when state is saved and the player was not added. */
+    /** @return false when state is saved or the page is no longer the active stage. */
     fun handoff(web: Fragment, player: Fragment): Boolean {
+        if (stage !== web) return false
         val fm = activity.supportFragmentManager
         if (fm.isStateSaved) return false
         val tx = fm.beginTransaction().hide(web).add(R.id.fragment_container, player)
         tx.commitNow()
-        if (stage === web || stage == null) stage = player
+        stage = player
         model = PipPolicy.afterOpen(model, PipPolicy.Kind.PLAYER)
         maybeCapCorner()
         applySound()
@@ -166,9 +169,14 @@ class PipController(
             closeCorner()
             return
         }
-        if (fragment !== stage) return
         val fm = activity.supportFragmentManager
         if (fm.isStateSaved) return
+        if (fragment !== stage) {
+            if (fragment !is MainFragment && fragment.isAdded) {
+                fm.beginTransaction().remove(fragment).commitNow()
+            }
+            return
+        }
         val tx = fm.beginTransaction().remove(fragment)
         val reveal = hiddenExcept(fragment)
         if (reveal != null) tx.show(reveal)

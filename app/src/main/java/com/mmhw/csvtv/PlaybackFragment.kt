@@ -105,6 +105,8 @@ class PlaybackFragment : Fragment(), PipSurface {
     private var audible = true
     private var decoderCapped = false
     private var backCallback: OnBackPressedCallback? = null
+    private var fromWebViewHandoff = false
+    private val handoffInitialTimeoutRunnable = Runnable { onHandoffInitialLoadTimeout() }
 
     private var isFirstFrameRendered = false
     private var isStallRestarting = false
@@ -139,6 +141,7 @@ class PlaybackFragment : Fragment(), PipSurface {
         private const val DECODER_MODE_HARDWARE = 0
         private const val DECODER_MODE_SOFTWARE = 1
         private const val FATAL_ERROR_AUTO_CLOSE_DELAY_MS = 3000L
+        private const val WEBVIEW_HANDOFF_INITIAL_TIMEOUT_MS = 10_000L
     }
 
     override fun onCreateView(
@@ -177,8 +180,13 @@ class PlaybackFragment : Fragment(), PipSurface {
         hideError()
         isShowingFatalError = false
 
+        fromWebViewHandoff = arguments?.getBoolean(WebViewFragment.ARG_FROM_WEBVIEW_HANDOFF, false) ?: false
         playerView?.useController = false
         playerView?.keepScreenOn = true
+        if (!inCorner) {
+            playerView?.isFocusable = true
+            playerView?.requestFocus()
+        }
 
         pipButton = view.findViewById(R.id.btn_pip)
         pipButton?.setOnClickListener {
@@ -275,6 +283,16 @@ class PlaybackFragment : Fragment(), PipSurface {
         }
 
         if (httpDataSourceFactory == null) {
+            val userAgent = arguments?.getString(WebViewFragment.ARG_USER_AGENT)
+                ?.takeIf { it.isNotBlank() }
+                ?: "ExoPlayer-CSVTV"
+            val referer = arguments?.getString(WebViewFragment.ARG_REFERER)
+                ?.takeIf { it.isNotBlank() }
+            val origin = arguments?.getString(WebViewFragment.ARG_ORIGIN)
+                ?.takeIf { it.isNotBlank() }
+            val fallbackCookie = arguments?.getString(WebViewFragment.ARG_COOKIE)
+                ?.takeIf { it.isNotBlank() }
+
             val okHttpClient = OkHttpClient.Builder()
                 .connectionPool(okhttp3.ConnectionPool(5, 5, TimeUnit.MINUTES))
                 .sslSocketFactory(createUnsafeSslContext().socketFactory, createUnsafeTrustManager())
@@ -285,10 +303,42 @@ class PlaybackFragment : Fragment(), PipSurface {
                 .readTimeout(30, TimeUnit.SECONDS)
                 .callTimeout(60, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val reqUrl = req.url.toString()
+                    val builder = req.newBuilder()
+                    if (referer != null && req.header("Referer") == null) {
+                        builder.header("Referer", referer)
+                    }
+                    if (origin != null && req.header("Origin") == null) {
+                        builder.header("Origin", origin)
+                    }
+                    if (req.header("Cookie") == null) {
+                        val cookie = try {
+                            android.webkit.CookieManager.getInstance().getCookie(reqUrl)
+                                ?.takeIf { it.isNotBlank() }
+                        } catch (_: Exception) {
+                            null
+                        } ?: fallbackCookie
+                        if (!cookie.isNullOrBlank()) {
+                            builder.header("Cookie", cookie)
+                        }
+                    }
+                    chain.proceed(builder.build())
+                }
                 .build()
 
+            val defaultHeaders = mutableMapOf<String, String>()
+            if (referer != null) defaultHeaders["Referer"] = referer
+            if (origin != null) defaultHeaders["Origin"] = origin
+
             httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
-                .setUserAgent("ExoPlayer-CSVTV")
+                .setUserAgent(userAgent)
+                .apply {
+                    if (defaultHeaders.isNotEmpty()) {
+                        setDefaultRequestProperties(defaultHeaders)
+                    }
+                }
         }
 
         releasePlayerSafely()
@@ -346,7 +396,11 @@ class PlaybackFragment : Fragment(), PipSurface {
                 if (playbackPosition > 0 && !isLikelyLive) {
                     seekTo(playbackPosition)
                 }
-                playWhenReady = false
+                playWhenReady = true
+                if (fromWebViewHandoff && !isFirstFrameRendered) {
+                    handler.removeCallbacks(handoffInitialTimeoutRunnable)
+                    handler.postDelayed(handoffInitialTimeoutRunnable, WEBVIEW_HANDOFF_INITIAL_TIMEOUT_MS)
+                }
 
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -375,7 +429,7 @@ class PlaybackFragment : Fragment(), PipSurface {
                                 // Previously removeCallbacks(stallCheckRunnable) on every state
                                 // change left long rebuffers (60s+) without auto-reconnect until
                                 // OkHttp finally threw SocketTimeoutException.
-                                if (isFirstFrameRendered && !isShowingFatalError) {
+                                if (!isShowingFatalError) {
                                     noteBufferingEpisode(player?.bufferedPosition ?: 0L)
                                     ensureStallDetectionRunning()
                                 }
@@ -510,6 +564,7 @@ class PlaybackFragment : Fragment(), PipSurface {
                         }
                         handler.removeCallbacks(stallCheckRunnable)
                         handler.removeCallbacks(stablePlaybackCreditRunnable)
+                        handler.removeCallbacks(handoffInitialTimeoutRunnable)
                         isStallRestarting = false
 
                         val isVideoError = isVideoDecoderError(error)
@@ -575,6 +630,10 @@ class PlaybackFragment : Fragment(), PipSurface {
                             }
 
                             // Unsupported / unrecoverable
+                            if (fromWebViewHandoff && !isFirstFrameRendered) {
+                                fallbackToWebViewFromHandoff()
+                                return
+                            }
                             isShowingFatalError = true
                             val detail = when {
                                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
@@ -605,7 +664,19 @@ class PlaybackFragment : Fragment(), PipSurface {
 
                         // HTML/JSON/unknown bytes — not a media container. Don't retry as video.
                         if (isUnrecognizedContainer(error)) {
-                            openPageInWebView()
+                            if (fromWebViewHandoff) {
+                                fallbackToWebViewFromHandoff()
+                            } else {
+                                openPageInWebView()
+                            }
+                            return
+                        }
+
+                        // WebView auto-handoff that fails before rendering any frame: return immediately
+                        // to the webpage's own video player instead of forcing 3 slow retries + 3s error screen.
+                        if (fromWebViewHandoff && !isFirstFrameRendered) {
+                            Log.w(TAG, "WebView handoff failed before first frame; returning to web player: ${error.message}")
+                            fallbackToWebViewFromHandoff()
                             return
                         }
 
@@ -646,6 +717,10 @@ class PlaybackFragment : Fragment(), PipSurface {
 
                     override fun onRenderedFirstFrame() {
                         isFirstFrameRendered = true
+                        handler.removeCallbacks(handoffInitialTimeoutRunnable)
+                        if (fromWebViewHandoff) {
+                            notifyWebViewHandoffRendered()
+                        }
                         // Never persist live edge offsets for later seeks — they go stale quickly.
                         playbackPosition = if (player?.isCurrentMediaItemLive == true) {
                             0L
@@ -779,6 +854,39 @@ class PlaybackFragment : Fragment(), PipSurface {
         val blob = errorTextBlob(error)
         return blob.contains("UnrecognizedInputFormat", ignoreCase = true) ||
             blob.contains("None of the available extractors", ignoreCase = true)
+    }
+
+    private fun notifyWebViewHandoffRendered() {
+        if (!isAdded) return
+        parentFragmentManager.fragments
+            .filterIsInstance<WebViewFragment>()
+            .lastOrNull()
+            ?.onNativeHandoffFrameRendered()
+    }
+
+    private fun onHandoffInitialLoadTimeout() {
+        if (!isAdded || isDetached || !fromWebViewHandoff || isFirstFrameRendered) return
+        val p = player
+        if (p != null && p.playbackState == Player.STATE_READY && p.isPlaying) return
+        Log.w(TAG, "WebView handoff timed out on initial load; falling back to web player")
+        fallbackToWebViewFromHandoff()
+    }
+
+    private fun fallbackToWebViewFromHandoff() {
+        if (!isAdded) return
+        handler.removeCallbacks(stallCheckRunnable)
+        handler.removeCallbacks(stablePlaybackCreditRunnable)
+        handler.removeCallbacks(handoffInitialTimeoutRunnable)
+        parentFragmentManager.fragments
+            .filterIsInstance<WebViewFragment>()
+            .lastOrNull()
+            ?.onNativeHandoffFailed()
+        releasePlayerSafely()
+        player = null
+        context?.let {
+            Toast.makeText(it, "Playing in web player…", Toast.LENGTH_SHORT).show()
+        }
+        leaveStage()
     }
 
     private fun openPageInWebView() {
@@ -1261,6 +1369,7 @@ class PlaybackFragment : Fragment(), PipSurface {
         super.onStop()
         handler.removeCallbacks(stallCheckRunnable)
         handler.removeCallbacks(bufferStepDownRunnable)
+        handler.removeCallbacks(handoffInitialTimeoutRunnable)
         player?.let {
             // No paused keep-alive: drop live streams cleanly; only keep VOD offset for resume.
             playbackPosition = if (it.isCurrentMediaItemLive) 0L else it.currentPosition
@@ -1523,6 +1632,11 @@ class PlaybackFragment : Fragment(), PipSurface {
                     Log.i(TAG, "Resuming with ${ahead}ms buffered — source stopped extending the buffer")
                 }
                 PlaybackBufferPolicy.BufferingAction.RECONNECT -> {
+                    if (fromWebViewHandoff && !isFirstFrameRendered) {
+                        Log.w(TAG, "WebView handoff stalled before first frame; falling back to web player")
+                        fallbackToWebViewFromHandoff()
+                        return
+                    }
                     Log.w(TAG, "Video stalled (buffer not growing). Restarting player.")
                     showStatus("Stream stalled — reconnecting…")
                     restartPlayer(fullReinit = consecutiveStallRestarts >= 1)

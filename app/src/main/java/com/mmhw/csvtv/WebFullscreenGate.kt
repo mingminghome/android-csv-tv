@@ -17,11 +17,26 @@ class WebFullscreenGate(
     var suppressUntilUserAction: Boolean = false
         private set
 
+    var lockedUntilNewPage: Boolean = false
+        private set
+
     private var cooldownUntilMs: Long = 0L
     private var allowNextSiteRequest: Boolean = false
 
     fun onUserExitedFullscreen() {
         suppressUntilUserAction = true
+        allowNextSiteRequest = false
+        cooldownUntilMs = clockMs() + HIDE_COOLDOWN_MS
+    }
+
+    /**
+     * Native handoff stalled or failed on this site before rendering a frame.
+     * Keep auto-handoff locked across in-page clicks so the webpage's own player
+     * can be used without being hijacked again; unlock only on a new address or refresh.
+     */
+    fun onHandoffFailedForSite() {
+        suppressUntilUserAction = true
+        lockedUntilNewPage = true
         allowNextSiteRequest = false
         cooldownUntilMs = clockMs() + HIDE_COOLDOWN_MS
     }
@@ -33,17 +48,20 @@ class WebFullscreenGate(
 
     fun onUserRequestedFullscreen() {
         suppressUntilUserAction = false
+        lockedUntilNewPage = false
         cooldownUntilMs = 0L
         allowNextSiteRequest = true
     }
 
     fun onUserPageClick() {
+        if (lockedUntilNewPage) return
         suppressUntilUserAction = false
         cooldownUntilMs = 0L
     }
 
     fun onNavigatedToNewPage() {
         suppressUntilUserAction = false
+        lockedUntilNewPage = false
         cooldownUntilMs = 0L
         allowNextSiteRequest = false
     }
@@ -53,6 +71,7 @@ class WebFullscreenGate(
             allowNextSiteRequest = false
             return true
         }
+        if (lockedUntilNewPage) return false
         if (suppressUntilUserAction) return false
         if (clockMs() < cooldownUntilMs) return false
         return true

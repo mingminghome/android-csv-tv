@@ -103,14 +103,25 @@ class WebViewFragment : Fragment(), PipSurface {
     private val keyResetRunnable = Runnable { lastMoveKeyCode = -1 }
 
     // When a non-browser WebView loads an embed page that fetches HLS, hand off to native player once.
+    @Volatile
     private var handedOffToNativePlayer = false
+    @Volatile
+    private var handoffPlayedSuccessfully = false
     /**
      * Stream URL we just handed off / returned from. Suppress auto re-handoff of the same
      * dead source when the page keeps requesting it (HLS playlist poll, HTML video retry).
      * Cleared on navigation to a different page or explicit refresh.
      */
+    @Volatile
     private var suppressHandoffUrl: String? = null
+    @Volatile
     private var lastWebPageUrl: String? = null
+    /**
+     * Hosts where native handoff stalled or failed before rendering a frame.
+     * Further video clicks on that site stay in the webpage's own player until refresh or new URL.
+     */
+    private val handoffSuppressedHosts: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val fullscreenGate = WebFullscreenGate()
     private val handoffGate = WebFullscreenGate()
     private var hidingFullscreenOurselves = false
@@ -163,12 +174,8 @@ class WebViewFragment : Fragment(), PipSurface {
         ViewCompat.setOnApplyWindowInsetsListener(view) { v, insets ->
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
             if (!imeVisible && webInputKeyboardShown && usesTvPointer()) {
-                webInputKeyboardShown = false
-                webView.isFocusable = false
-                webView.isFocusableInTouchMode = false
-                webView.clearFocus()
-                if (isAdded) {
-                    container.requestFocus()
+                releaseWebInputFocus(restoreContainerFocus = true)
+                if (isStageActive()) {
                     setCursorVisibility(true)
                 }
             }
@@ -177,8 +184,18 @@ class WebViewFragment : Fragment(), PipSurface {
 
         // Initialize fullscreen and pointer containers EARLY so that setCursorVisibility
         // and updateToolbarButtonsFocus can safely access the lateinit properties.
-        fullscreenContainer = FrameLayout(requireContext()).apply {
+        fullscreenContainer = object : FrameLayout(requireContext()) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (isInFullscreen && isStageActive()) {
+                    if (handleKeyEvent(event.keyCode, event)) {
+                        return true
+                    }
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
             id = View.generateViewId()
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -659,6 +676,13 @@ class WebViewFragment : Fragment(), PipSurface {
                             if (fullscreenGate.suppressUntilUserAction) {
                                 blockSiteFullscreenApi()
                             }
+                            if (!isStageActive()) {
+                                if (isHidden || handedOffToNativePlayer) {
+                                    pauseHtmlMedia()
+                                    setActivityOverlaysVisible(false)
+                                }
+                                return@refreshChallengeState
+                            }
                             if (!isInFullscreen) {
                                 setCursorVisibility(true)
                                 centerPointerOnHost()
@@ -668,10 +692,13 @@ class WebViewFragment : Fragment(), PipSurface {
                 }
 
                 updateContentDimensions()
-                // Stream opened via WebView: keep HTML5 video alive (autoplay + stall recovery)
-                if (!isBrowserCard) {
+                // Stream opened via WebView: keep HTML5 video alive only while this page is the active stage.
+                if (!isBrowserCard && isStageActive()) {
                     tryPlayHtmlVideo()
                     startHtmlVideoStallMonitor()
+                } else if (isHidden || handedOffToNativePlayer) {
+                    pauseHtmlMedia()
+                    stopHtmlVideoStallMonitor()
                 }
             }
 
@@ -688,7 +715,8 @@ class WebViewFragment : Fragment(), PipSurface {
 
                 // Non-browser: navigating to a direct stream → native player (has reconnect)
                 if (!isBrowserCard && Utils.isVideoStream(url, null) && shouldAutoHandoff(url)) {
-                    handOffToNativePlayer(url)
+                    val headers = request.requestHeaders?.let { HashMap(it) }
+                    handOffToNativePlayer(url, headers)
                     return true
                 }
 
@@ -730,9 +758,10 @@ class WebViewFragment : Fragment(), PipSurface {
                 // After Back, skip ALL auto-handoff (including a different CDN line)
                 // until the user clicks, refreshes, or opens a new address.
                 if (!isBrowserCard && isHlsPlaylistUrl(url) && shouldAutoHandoff(url)) {
+                    val headers = request.requestHeaders?.let { HashMap(it) }
                     activity?.runOnUiThread {
                         if (isAdded && shouldAutoHandoff(url)) {
-                            handOffToNativePlayer(url)
+                            handOffToNativePlayer(url, headers)
                         }
                     }
                 }
@@ -786,6 +815,17 @@ class WebViewFragment : Fragment(), PipSurface {
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (!isStageActive()) {
+                    android.util.Log.i(
+                        "WebViewFragment",
+                        "Ignoring fullscreen request while WebView is hidden or in corner"
+                    )
+                    try {
+                        callback?.onCustomViewHidden()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
                 if (customView != null) {
                     onHideCustomView()
                     return
@@ -802,6 +842,8 @@ class WebViewFragment : Fragment(), PipSurface {
                     return
                 }
 
+                cancelPendingClick()
+                releaseWebInputFocus()
                 isInFullscreen = true
                 setCursorVisibility(false)
                 customView = view
@@ -821,6 +863,9 @@ class WebViewFragment : Fragment(), PipSurface {
                     AppChrome.setPlaybackFullscreen(requireActivity(), true)
                 }
 
+                view?.isFocusable = false
+                view?.isFocusableInTouchMode = false
+                fullscreenContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 fullscreenContainer.addView(view, FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -838,39 +883,7 @@ class WebViewFragment : Fragment(), PipSurface {
             }
 
             override fun onHideCustomView() {
-                if (customView == null) return
-
-                if (!hidingFullscreenOurselves) {
-                    // Site X / player chrome: same trap as Back if they re-request immediately.
-                    fullscreenGate.onUserExitedFullscreen()
-                    blockSiteFullscreenApi()
-                } else {
-                    fullscreenGate.onFullscreenHidden()
-                }
-
-                isInFullscreen = false
-
-                if (usesTvPointer()) {
-                    @Suppress("DEPRECATION")
-                    requireActivity().window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
-                } else {
-                    (activity as? MainActivity)?.pip?.syncPlaybackFullscreen()
-                }
-
-                fullscreenContainer.visibility = View.GONE
-                container.visibility = View.VISIBLE
-
-                fullscreenContainer.setOnKeyListener(null)
-                if (usesTvPointer() && !webInputKeyboardShown) {
-                    container.requestFocus()
-                }
-
-                fullscreenContainer.removeView(customView)
-                customViewCallback?.onCustomViewHidden()
-                customView = null
-                customViewCallback = null
-
-                setCursorVisibility(true)
+                hideCustomViewInternal()
             }
 
             override fun onCreateWindow(
@@ -896,6 +909,75 @@ class WebViewFragment : Fragment(), PipSurface {
             webView.isFocusable = true
             webView.isFocusableInTouchMode = true
             applyPhoneWebChrome()
+        }
+    }
+
+    private fun isStageActive(): Boolean {
+        return isAdded && !isWebViewDestroyed && !isHidden && !inCorner && !handedOffToNativePlayer
+    }
+
+    private fun releaseWebInputFocus(restoreContainerFocus: Boolean = false) {
+        webInputKeyboardShown = false
+        if (usesTvPointer() && ::webView.isInitialized && !isWebViewDestroyed) {
+            webView.isFocusable = false
+            webView.isFocusableInTouchMode = false
+            webView.clearFocus()
+        }
+        if (restoreContainerFocus) {
+            restoreStageFocus()
+        }
+    }
+
+    private fun restoreStageFocus() {
+        if (!isStageActive() || !usesTvPointer() || webInputKeyboardShown) return
+        if (isInFullscreen && ::fullscreenContainer.isInitialized) {
+            fullscreenContainer.requestFocus()
+        } else if (::container.isInitialized) {
+            container.requestFocus()
+        }
+    }
+
+    private fun hideCustomViewInternal() {
+        if (customView == null) return
+
+        if (!hidingFullscreenOurselves) {
+            // Site X / player chrome: same trap as Back if they re-request immediately.
+            fullscreenGate.onUserExitedFullscreen()
+            blockSiteFullscreenApi()
+        } else {
+            fullscreenGate.onFullscreenHidden()
+        }
+
+        isInFullscreen = false
+
+        if (usesTvPointer()) {
+            @Suppress("DEPRECATION")
+            activity?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        } else {
+            (activity as? MainActivity)?.pip?.syncPlaybackFullscreen()
+        }
+
+        if (::fullscreenContainer.isInitialized) {
+            fullscreenContainer.visibility = View.GONE
+            fullscreenContainer.setOnKeyListener(null)
+            fullscreenContainer.removeView(customView)
+        }
+        if (::container.isInitialized) {
+            container.visibility = if (isHidden) View.GONE else View.VISIBLE
+        }
+
+        try {
+            customViewCallback?.onCustomViewHidden()
+        } catch (_: Exception) {
+        }
+        customView = null
+        customViewCallback = null
+
+        if (isStageActive()) {
+            restoreStageFocus()
+            setCursorVisibility(true)
+        } else {
+            setCursorVisibility(false)
         }
     }
 
@@ -1202,20 +1284,68 @@ class WebViewFragment : Fragment(), PipSurface {
      * user does not re-do multi-step navigation from main browse.
      */
     private fun shouldAutoHandoff(streamUrl: String): Boolean {
-        if (inCorner || isBrowserCard || handedOffToNativePlayer || isWebViewDestroyed) return false
+        if (!isStageActive() || isBrowserCard) return false
+        val pip = (activity as? MainActivity)?.pip
+        if (pip != null && !pip.isOnStage(this)) return false
         if (!handoffGate.shouldAcceptSiteFullscreenRequest()) return false
         if (streamUrlsMatch(streamUrl, suppressHandoffUrl)) return false
+        val pageHost = WebSslPolicy.hostOf(lastWebPageUrl)
+        val streamHost = WebSslPolicy.hostOf(streamUrl)
+        if ((pageHost != null && handoffSuppressedHosts.contains(pageHost)) ||
+            (streamHost != null && handoffSuppressedHosts.contains(streamHost))
+        ) {
+            return false
+        }
         return true
     }
 
-    private fun handOffToNativePlayer(streamUrl: String) {
+    private fun handOffToNativePlayer(
+        streamUrl: String,
+        requestHeaders: Map<String, String>? = null
+    ) {
         if (!shouldAutoHandoff(streamUrl) || !isAdded) return
 
+        cancelPendingClick()
+        releaseWebInputFocus()
         handedOffToNativePlayer = true
+        handoffPlayedSuccessfully = false
         suppressHandoffUrl = streamUrl
         stopHtmlVideoStallMonitor()
         pauseHtmlMedia()
         setActivityOverlaysVisible(false)
+        if (::container.isInitialized) {
+            container.clearFocus()
+        }
+        val pageUrl = if (::webView.isInitialized && !isWebViewDestroyed) {
+            webView.url?.takeIf { it.isNotBlank() && !it.startsWith("about:") } ?: lastWebPageUrl
+        } else {
+            lastWebPageUrl
+        }
+        val userAgent = requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: if (::webView.isInitialized && !isWebViewDestroyed) {
+                webView.settings.userAgentString?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        val referer = requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: pageUrl
+        val origin = requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: WebViewDisplayPolicy.extractOrigin(pageUrl)
+        val cookie = try {
+            CookieManager.getInstance().getCookie(streamUrl)?.takeIf { it.isNotBlank() }
+                ?: pageUrl?.let { CookieManager.getInstance().getCookie(it)?.takeIf { c -> c.isNotBlank() } }
+        } catch (_: Exception) {
+            null
+        }
         if (::webView.isInitialized && !isWebViewDestroyed) {
             try {
                 webView.onPause()
@@ -1229,6 +1359,11 @@ class WebViewFragment : Fragment(), PipSurface {
         val fragment = PlaybackFragment().apply {
             arguments = Bundle().apply {
                 putString("video_url", streamUrl)
+                putBoolean(ARG_FROM_WEBVIEW_HANDOFF, true)
+                if (!userAgent.isNullOrBlank()) putString(ARG_USER_AGENT, userAgent)
+                if (!referer.isNullOrBlank()) putString(ARG_REFERER, referer)
+                if (!origin.isNullOrBlank()) putString(ARG_ORIGIN, origin)
+                if (!cookie.isNullOrBlank()) putString(ARG_COOKIE, cookie)
             }
         }
         val pip = (activity as? MainActivity)?.pip
@@ -1267,6 +1402,19 @@ class WebViewFragment : Fragment(), PipSurface {
         }
     }
 
+    /** Called by [PlaybackFragment] once the handed-off stream renders its first frame. */
+    fun onNativeHandoffFrameRendered() {
+        handoffPlayedSuccessfully = true
+    }
+
+    /** Called by [PlaybackFragment] when a handed-off stream fails or stalls on initial load. */
+    fun onNativeHandoffFailed() {
+        handoffPlayedSuccessfully = false
+        handoffGate.onHandoffFailedForSite()
+        WebSslPolicy.hostOf(lastWebPageUrl)?.let { handoffSuppressedHosts.add(it) }
+        WebSslPolicy.hostOf(suppressHandoffUrl)?.let { handoffSuppressedHosts.add(it) }
+    }
+
     /** Loose match so query-order / trailing junk differences still suppress re-handoff. */
     private fun streamUrlsMatch(a: String?, b: String?): Boolean {
         if (a.isNullOrBlank() || b.isNullOrBlank()) return false
@@ -1283,11 +1431,24 @@ class WebViewFragment : Fragment(), PipSurface {
      * other auto-handoff until a user click / refresh / new address — pages
      * often fetch a different CDN playlist immediately, which would reopen
      * the native player (the "fullscreen" trap on Back).
+     *
+     * When the native player left without rendering a single frame (stalled on
+     * loading or failed), keep auto-handoff locked for this site across clicks
+     * and resume the webpage's own HTML5 player so it can play smoothly.
      */
     private fun onReturnedFromNativePlayer() {
         if (isWebViewDestroyed || !isAdded) return
+        val playedInNative = handoffPlayedSuccessfully
         handedOffToNativePlayer = false
-        handoffGate.onUserExitedFullscreen()
+        handoffPlayedSuccessfully = false
+        if (playedInNative) {
+            handoffGate.onUserExitedFullscreen()
+        } else {
+            handoffGate.onHandoffFailedForSite()
+            val currentUrl = if (::webView.isInitialized) webView.url ?: lastWebPageUrl else lastWebPageUrl
+            WebSslPolicy.hostOf(currentUrl)?.let { handoffSuppressedHosts.add(it) }
+            WebSslPolicy.hostOf(suppressHandoffUrl)?.let { handoffSuppressedHosts.add(it) }
+        }
         if (::webView.isInitialized) {
             try {
                 webView.onResume()
@@ -1295,14 +1456,17 @@ class WebViewFragment : Fragment(), PipSurface {
             } catch (_: Exception) {
             }
         }
+        applyHtmlAudible(audible)
         if (!isBrowserCard) {
-            // Resume HTML5 only when we did not suppress a native handoff stream on this page.
-            // Stall monitor still useful for pages that never handed off.
+            if (!playedInNative) {
+                tryPlayHtmlVideo()
+            }
             startHtmlVideoStallMonitor()
         }
+        restoreStageFocus()
         android.util.Log.i(
             "WebViewFragment",
-            "Returned from native player; auto-handoff locked until user action"
+            "Returned from native player (played=$playedInNative); auto-handoff locked"
         )
     }
 
@@ -1589,6 +1753,8 @@ class WebViewFragment : Fragment(), PipSurface {
     }
 
     private fun handleKeyEvent(keyCode: Int, event: KeyEvent): Boolean {
+        if (!isStageActive()) return false
+
         // For the URL bar (treated as nav item, not direct editor), do not swallow
         // dpad directions here so the toolbar navigation logic can move between items.
         val isDirectional = keyCode == KeyEvent.KEYCODE_DPAD_UP ||
@@ -1720,7 +1886,9 @@ class WebViewFragment : Fragment(), PipSurface {
                 } else {
                     0f to 0f
                 }
-                webInputKeyboardShown = false
+                if (webInputKeyboardShown) {
+                    releaseWebInputFocus()
+                }
                 setCursorVisibility(true)
                 movePointer(deltaX, deltaY)
                 return true
@@ -1769,7 +1937,10 @@ class WebViewFragment : Fragment(), PipSurface {
      * 3) Return to main browse (same as Close)
      */
     private fun handleBackNavigation() {
-        if (isWebViewDestroyed || !isAdded) return
+        if (!isStageActive()) return
+        if (webInputKeyboardShown) {
+            releaseWebInputFocus(restoreContainerFocus = true)
+        }
         if (isInFullscreen) {
             exitFullscreenIfNeeded(userInitiated = true)
             return
@@ -1784,7 +1955,7 @@ class WebViewFragment : Fragment(), PipSurface {
     }
 
     private fun exitFullscreenIfNeeded(userInitiated: Boolean = false) {
-        if (!isInFullscreen) return
+        if (!isInFullscreen && customView == null) return
         if (userInitiated) {
             fullscreenGate.onUserExitedFullscreen()
             blockSiteFullscreenApi()
@@ -1792,13 +1963,25 @@ class WebViewFragment : Fragment(), PipSurface {
         hidingFullscreenOurselves = true
         try {
             if (::webView.isInitialized && !isWebViewDestroyed) {
-                webView.webChromeClient?.onHideCustomView()
+                try {
+                    webView.evaluateJavascript(WebViewDisplayPolicy.exitDocumentFullscreenJs(), null)
+                } catch (_: Exception) {
+                }
+            }
+            if (customView != null) {
+                hideCustomViewInternal()
             } else {
-                // Destroy/stop race: clear local FS state if the chrome client is already gone.
                 isInFullscreen = false
                 if (::fullscreenContainer.isInitialized) {
                     fullscreenContainer.visibility = View.GONE
                     fullscreenContainer.removeAllViews()
+                }
+                if (::container.isInitialized) {
+                    container.visibility = if (isHidden) View.GONE else View.VISIBLE
+                }
+                if (isStageActive()) {
+                    restoreStageFocus()
+                    setCursorVisibility(true)
                 }
             }
         } catch (_: Exception) {
@@ -1818,9 +2001,12 @@ class WebViewFragment : Fragment(), PipSurface {
     private fun allowSiteFullscreenAfterPageClick() {
         fullscreenGate.onUserPageClick()
         restoreSiteFullscreenApi()
-        // Same click is how the user picks another episode — allow native handoff again.
+        // Same click is how the user picks another episode — allow native handoff again
+        // unless native handoff is locked for this site after a stall/failure.
         handoffGate.onUserPageClick()
-        handedOffToNativePlayer = false
+        if (!handoffGate.lockedUntilNewPage) {
+            handedOffToNativePlayer = false
+        }
     }
 
     /** URL bar, Home, refresh, history: user left this page on purpose. */
@@ -1829,7 +2015,9 @@ class WebViewFragment : Fragment(), PipSurface {
         restoreSiteFullscreenApi()
         handoffGate.onNavigatedToNewPage()
         handedOffToNativePlayer = false
+        handoffPlayedSuccessfully = false
         suppressHandoffUrl = null
+        handoffSuppressedHosts.clear()
     }
 
     private fun blockSiteFullscreenApi() {
@@ -2026,7 +2214,9 @@ class WebViewFragment : Fragment(), PipSurface {
     }
 
     private fun movePointer(deltaX: Float, deltaY: Float) {
-        webInputKeyboardShown = false
+        if (webInputKeyboardShown) {
+            releaseWebInputFocus()
+        }
         pointerX += deltaX
         pointerY += deltaY
         clampPointerToHost()
@@ -2294,6 +2484,7 @@ class WebViewFragment : Fragment(), PipSurface {
     }
 
     private fun performClick() {
+        if (!isStageActive()) return
         // In normal mode, a click should always show the pointer
         if (!isInFullscreen) {
             setCursorVisibility(true)
@@ -2351,10 +2542,11 @@ class WebViewFragment : Fragment(), PipSurface {
                 )
                 if (WebViewInputPolicy.shouldOfferIme(isOnChallengePage)) {
                     Handler(Looper.getMainLooper()).postDelayed({
-                        if (!isWebViewDestroyed && isAdded) {
+                        if (isStageActive()) {
                             webView.evaluateJavascript(
-                                "(function(){var el=document.activeElement;return !!(el && (el.tagName==='INPUT' || el.tagName==='TEXTAREA' || el.isContentEditable));})()",
+                                WebViewDisplayPolicy.isActiveElementTextEditableJs(),
                                 { value ->
+                                    if (!isStageActive()) return@evaluateJavascript
                                     if (value != null && "true".equals(value.trim())) {
                                         webView.isFocusable = true
                                         webView.isFocusableInTouchMode = true
@@ -2362,6 +2554,8 @@ class WebViewFragment : Fragment(), PipSurface {
                                         val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                                         imm.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
                                         webInputKeyboardShown = true
+                                    } else if (webInputKeyboardShown) {
+                                        releaseWebInputFocus(restoreContainerFocus = true)
                                     }
                                 }
                             )
@@ -2420,6 +2614,11 @@ class WebViewFragment : Fragment(), PipSurface {
         backCallback?.isEnabled = !hidden && !inCorner
         if (hidden) {
             // Real hide (native handoff). A corner page is resized, not hidden.
+            cancelPendingClick()
+            releaseWebInputFocus()
+            if (::container.isInitialized) {
+                container.clearFocus()
+            }
             setActivityOverlaysVisible(false)
             stopHtmlVideoStallMonitor()
             pauseHtmlMedia()
@@ -2613,6 +2812,11 @@ class WebViewFragment : Fragment(), PipSurface {
         const val ARG_URL = "url"
         const val ARG_BROWSER_CARD = "is_browser_card"
         const val ARG_SKIP_NATIVE_HANDOFF = "skip_native_handoff"
+        const val ARG_FROM_WEBVIEW_HANDOFF = "from_webview_handoff"
+        const val ARG_USER_AGENT = "user_agent"
+        const val ARG_REFERER = "referer"
+        const val ARG_ORIGIN = "origin"
+        const val ARG_COOKIE = "cookie"
 
         fun create(
             url: String,

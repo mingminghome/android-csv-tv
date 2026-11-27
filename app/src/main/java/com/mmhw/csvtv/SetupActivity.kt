@@ -372,7 +372,7 @@ class SetupActivity : FragmentActivity() {
         } catch (e: Exception) {
             null
         }
-        val version = packageInfo?.versionName ?: "1.2.0"
+        val version = packageInfo?.versionName ?: "1.2.1"
         AlertDialog.Builder(this)
             .setTitle("About")
             .setMessage("Version: $version\nDeveloper: MingMingHomeWork")

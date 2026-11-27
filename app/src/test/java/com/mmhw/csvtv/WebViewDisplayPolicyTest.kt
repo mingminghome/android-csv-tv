@@ -87,4 +87,30 @@ class WebViewDisplayPolicyTest {
         assertTrue(js.contains("document.documentElement"))
         assertTrue(js.contains("document.body"))
     }
+
+    @Test
+    fun isActiveElementTextEditableJs_excludesPlayerRangeAndButtonInputs() {
+        val js = WebViewDisplayPolicy.isActiveElementTextEditableJs()
+        assertTrue(js.contains("TEXTAREA"))
+        assertTrue(js.contains("isContentEditable"))
+        assertTrue(js.contains("'range'"))
+        assertTrue(js.contains("'checkbox'"))
+        assertTrue(js.contains("'button'"))
+        assertTrue(js.contains("readOnly"))
+        assertTrue(js.contains("disabled"))
+    }
+
+    @Test
+    fun extractOrigin_returnsSchemeHostAndOptionalPort() {
+        assertEquals(
+            "https://embed.example.com",
+            WebViewDisplayPolicy.extractOrigin("https://embed.example.com/player/index.html?id=1")
+        )
+        assertEquals(
+            "http://192.168.1.10:8080",
+            WebViewDisplayPolicy.extractOrigin("http://192.168.1.10:8080/live/stream.m3u8")
+        )
+        assertEquals(null, WebViewDisplayPolicy.extractOrigin("about:blank"))
+        assertEquals(null, WebViewDisplayPolicy.extractOrigin(""))
+    }
 }

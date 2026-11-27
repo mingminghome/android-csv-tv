@@ -50,6 +50,7 @@
 - **Security Redirect Alert**: Prompts the user with a confirmation dialog before allowing external webpage redirects.
 - **Clean WebView Termination**: Destroys the WebView and frees overlays on close. Cookies stay so a later visit can reuse a completed check.
 - **Screensaver Prevention**: Keeps the display active during WebView video streams.
+- **Smart Stream Handoff & Fallback**: Forwards browser `User-Agent`, `Referer`, `Origin`, and cookies when handing off web HLS streams to the native player, and automatically falls back to the webpage's built-in player if a site's stream stalls or fails on initial load.
 
 ## Screenshots
 ![tv](https://github.com/user-attachments/assets/56ccfd78-cef4-4b93-8a2f-e0064c0f3557)
