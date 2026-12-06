@@ -7,7 +7,9 @@ import android.view.KeyEvent
  *
  * The stage keeps D-pad and, unless Audio was flipped, the sound.
  * Menu opens a bar. The P key does the same thing, because a computer
- * keyboard has no Menu key. Close is on that bar, and a held Back on the
+ * keyboard has no Menu key. Bookmark does too: the Kodak remote's gear
+ * opens Android Settings, and its Assistant key never reaches the app.
+ * Close is on that bar, and a held Back on the
  * corner closes it too. A short Back on the corner only returns focus to
  * the stage. Escape follows Back.
  */
@@ -286,9 +288,15 @@ object PipPolicy {
         }
     }
 
-    /** Menu on a remote. P on a keyboard. */
+    /** Menu, P, or Bookmark. Assistant and Settings never reach this app on the Kodak remote. */
+    fun isBarKey(keyCode: Int): Boolean = isMenuKey(keyCode)
+
     private fun isMenuKey(keyCode: Int): Boolean {
-        return keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_P
+        return keyCode == KeyEvent.KEYCODE_MENU ||
+            keyCode == KeyEvent.KEYCODE_P ||
+            keyCode == KeyEvent.KEYCODE_BOOKMARK ||
+            keyCode == KeyEvent.KEYCODE_ASSIST ||
+            keyCode == KeyEvent.KEYCODE_VOICE_ASSIST
     }
 
     private fun isBackKey(keyCode: Int): Boolean {

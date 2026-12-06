@@ -204,6 +204,10 @@ class WebViewFragment : Fragment(), PipSurface {
             @Suppress("DEPRECATION")
             setBackgroundColor(resources.getColor(android.R.color.black))
         }
+        ViewCompat.setOnApplyWindowInsetsListener(fullscreenContainer) { v, _ ->
+            v.setPadding(0, 0, 0, 0)
+            WindowInsetsCompat.CONSUMED
+        }
         activityContent?.addView(fullscreenContainer)
 
         pointerContainer = FrameLayout(requireContext()).apply {
@@ -865,13 +869,42 @@ class WebViewFragment : Fragment(), PipSurface {
 
                 view?.isFocusable = false
                 view?.isFocusableInTouchMode = false
+                view?.scaleX = 1f
+                view?.scaleY = 1f
+                view?.translationX = 0f
+                view?.translationY = 0f
+                view?.setPadding(0, 0, 0, 0)
+
+                // Disable wide/overview desktop scaling while fullscreen is active so
+                // Chromium's FullScreenView renders at 1:1 device scale instead of
+                // shrinking the picture into the top-left corner on TV.
+                if (::webView.isInitialized && !isWebViewDestroyed) {
+                    try {
+                        webView.settings.loadWithOverviewMode = false
+                        webView.settings.useWideViewPort = false
+                        webView.setInitialScale(0)
+                        webView.evaluateJavascript(WebViewDisplayPolicy.fullscreenViewportJs(), null)
+                    } catch (_: Exception) {
+                    }
+                }
+
                 fullscreenContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                fullscreenContainer.addView(view, FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                ))
+                fullscreenContainer.setPadding(0, 0, 0, 0)
+                fullscreenContainer.removeAllViews()
+                fullscreenContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.Gravity.CENTER
+                    )
+                )
 
                 fullscreenContainer.visibility = View.VISIBLE
+                fullscreenContainer.bringToFront()
+                if (usesTvPointer() && ::pointerContainer.isInitialized) {
+                    pointerContainer.bringToFront()
+                }
                 container.visibility = View.INVISIBLE
 
                 fullscreenContainer.isFocusable = true
@@ -879,6 +912,19 @@ class WebViewFragment : Fragment(), PipSurface {
                 fullscreenContainer.requestFocus()
                 fullscreenContainer.setOnKeyListener { _, keyCode, event ->
                     handleKeyEvent(keyCode, event)
+                }
+                fullscreenContainer.requestLayout()
+                view?.requestLayout()
+
+                // Re-apply after FullScreenView finishes its first layout pass so players
+                // recalculate dimensions against the full TV display.
+                fullscreenContainer.post {
+                    if (isInFullscreen && ::webView.isInitialized && !isWebViewDestroyed) {
+                        try {
+                            webView.evaluateJavascript(WebViewDisplayPolicy.fullscreenViewportJs(), null)
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
             }
 
@@ -972,6 +1018,20 @@ class WebViewFragment : Fragment(), PipSurface {
         }
         customView = null
         customViewCallback = null
+
+        if (::webView.isInitialized && !isWebViewDestroyed) {
+            try {
+                webView.settings.useWideViewPort = true
+                resetOverviewScale()
+                webView.evaluateJavascript(WebViewDisplayPolicy.exitFullscreenViewportJs(), null)
+                webView.post {
+                    if (!isInFullscreen && !isWebViewDestroyed && ::webView.isInitialized) {
+                        injectLayoutViewport()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
 
         if (isStageActive()) {
             restoreStageFocus()
@@ -1657,7 +1717,7 @@ class WebViewFragment : Fragment(), PipSurface {
     }
 
     private fun injectLayoutViewport() {
-        if (isWebViewDestroyed || !::webView.isInitialized) return
+        if (isWebViewDestroyed || !::webView.isInitialized || isInFullscreen) return
         if (isOnChallengePage || WebChallengePolicy.isChallengeUrl(webView.url)) return
         val js = if (isDesktopMode) {
             WebViewDisplayPolicy.desktopViewportJs()

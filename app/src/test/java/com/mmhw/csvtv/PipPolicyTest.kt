@@ -123,6 +123,24 @@ class PipPolicyTest {
     }
 
     @Test
+    fun bookmarkKeyMatchesMenu() {
+        val open = PipPolicy.onKey(stagePlayer(), KeyEvent.KEYCODE_BOOKMARK, longBack = false)
+        assertEquals(PipPolicy.Effect.OPEN_BAR, open.effect)
+        val closed = PipPolicy.onKey(open.model, KeyEvent.KEYCODE_BOOKMARK, longBack = false)
+        assertEquals(PipPolicy.Effect.CLOSE_BAR, closed.effect)
+    }
+
+    @Test
+    fun microphoneKeyMatchesMenu() {
+        val open = PipPolicy.onKey(stagePlayer(), KeyEvent.KEYCODE_ASSIST, longBack = false)
+        assertEquals(PipPolicy.Effect.OPEN_BAR, open.effect)
+        val voice = PipPolicy.onKey(stagePlayer(), KeyEvent.KEYCODE_VOICE_ASSIST, longBack = false)
+        assertEquals(PipPolicy.Effect.OPEN_BAR, voice.effect)
+        val closed = PipPolicy.onKey(open.model, KeyEvent.KEYCODE_ASSIST, longBack = false)
+        assertEquals(PipPolicy.Effect.CLOSE_BAR, closed.effect)
+    }
+
+    @Test
     fun stageDpadIsLeftAlone() {
         val parked = PipPolicy.afterMinimize(stagePlayer(), PipPolicy.Kind.NONE)
         val step = PipPolicy.onKey(parked, KeyEvent.KEYCODE_DPAD_RIGHT, longBack = false)

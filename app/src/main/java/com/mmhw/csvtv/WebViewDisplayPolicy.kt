@@ -32,6 +32,7 @@ object WebViewDisplayPolicy {
                 }
                 function apply() {
                     if (window.__csvtvViewportMode !== 'desktop') return;
+                    if (window.__csvtvInFullscreen || document.fullscreenElement || document.webkitFullscreenElement) return;
                     var meta = document.querySelector('meta[name="viewport"]');
                     if (!meta) {
                         meta = document.createElement('meta');
@@ -92,6 +93,107 @@ object WebViewDisplayPolicy {
                     b.style.removeProperty('overflow-x');
                     b.style.removeProperty('overflow-y');
                 }
+            } catch (e) {}
+        })();
+    """.trimIndent()
+
+    /**
+     * Lock the page to a 1:1 device-width viewport while HTML5 fullscreen is active.
+     * Desktop mode (`width=1280+` with overview zoom) shrinks fullscreen players into
+     * the top-left corner of Android TV WebView's FullScreenView with black space around them.
+     */
+    fun fullscreenViewportJs(): String = """
+        (function() {
+            try {
+                window.__csvtvInFullscreen = true;
+                var meta = document.querySelector('meta[name="viewport"]');
+                if (!meta) {
+                    meta = document.createElement('meta');
+                    meta.setAttribute('name', 'viewport');
+                    (document.head || document.documentElement).appendChild(meta);
+                }
+                if (window.__csvtvSavedViewport === undefined) {
+                    window.__csvtvSavedViewport = meta.getAttribute('content') || '';
+                }
+                meta.setAttribute(
+                    'content',
+                    'width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover'
+                );
+                function injectStyle(doc) {
+                    if (!doc) return;
+                    var style = doc.getElementById('__csvtv_fs_style');
+                    if (!style) {
+                        style = doc.createElement('style');
+                        style.id = '__csvtv_fs_style';
+                        (doc.head || doc.documentElement).appendChild(style);
+                    }
+                    style.textContent =
+                        'html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }' +
+                        ':fullscreen, :-webkit-full-screen {' +
+                        '  position: fixed !important; top: 0 !important; left: 0 !important;' +
+                        '  right: 0 !important; bottom: 0 !important;' +
+                        '  width: 100vw !important; height: 100vh !important;' +
+                        '  max-width: 100vw !important; max-height: 100vh !important;' +
+                        '  min-width: 100vw !important; min-height: 100vh !important;' +
+                        '  margin: 0 !important; padding: 0 !important; border: 0 !important;' +
+                        '  transform: none !important; zoom: 1 !important;' +
+                        '  background: #000 !important; box-sizing: border-box !important;' +
+                        '}' +
+                        ':fullscreen video, :-webkit-full-screen video,' +
+                        'video:fullscreen, video:-webkit-full-screen {' +
+                        '  width: 100% !important; height: 100% !important;' +
+                        '  max-width: 100% !important; max-height: 100% !important;' +
+                        '  object-fit: contain !important; margin: 0 !important;' +
+                        '  padding: 0 !important; transform: none !important;' +
+                        '}' +
+                        ':fullscreen iframe, :-webkit-full-screen iframe,' +
+                        'iframe:fullscreen, iframe:-webkit-full-screen {' +
+                        '  width: 100% !important; height: 100% !important;' +
+                        '  max-width: 100% !important; max-height: 100% !important;' +
+                        '  border: 0 !important; margin: 0 !important;' +
+                        '  padding: 0 !important; transform: none !important;' +
+                        '}';
+                }
+                injectStyle(document);
+                try {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                        try { injectStyle(iframes[i].contentDocument); } catch (e2) {}
+                    }
+                } catch (e3) {}
+                try { window.scrollTo(0, 0); } catch (e4) {}
+                try { window.dispatchEvent(new Event('resize')); } catch (e5) {}
+            } catch (e) {}
+        })();
+    """.trimIndent()
+
+    /** Remove fullscreen CSS overrides and release the fullscreen viewport lock on exit. */
+    fun exitFullscreenViewportJs(): String = """
+        (function() {
+            try {
+                window.__csvtvInFullscreen = false;
+                function removeStyle(doc) {
+                    if (!doc) return;
+                    var style = doc.getElementById('__csvtv_fs_style');
+                    if (style && style.parentNode) {
+                        style.parentNode.removeChild(style);
+                    }
+                }
+                removeStyle(document);
+                try {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                        try { removeStyle(iframes[i].contentDocument); } catch (e2) {}
+                    }
+                } catch (e3) {}
+                if (window.__csvtvSavedViewport !== undefined) {
+                    var meta = document.querySelector('meta[name="viewport"]');
+                    if (meta && window.__csvtvSavedViewport) {
+                        meta.setAttribute('content', window.__csvtvSavedViewport);
+                    }
+                    delete window.__csvtvSavedViewport;
+                }
+                try { window.dispatchEvent(new Event('resize')); } catch (e4) {}
             } catch (e) {}
         })();
     """.trimIndent()

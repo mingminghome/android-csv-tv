@@ -256,9 +256,18 @@ class PipController(
             return true
         }
         if (event.action != KeyEvent.ACTION_DOWN) return false
+        // A held bookmark or menu key repeats. The first press opens the bar; later repeats must not close it.
+        if (PipPolicy.isBarKey(event.keyCode) && event.repeatCount > 0) return true
         // Let a text field keep the letter P.
         if (event.keyCode == KeyEvent.KEYCODE_P && activity.currentFocus is android.widget.EditText) {
             return false
+        }
+        if (PipPolicy.isBarKey(event.keyCode) &&
+            model.stage == PipPolicy.Kind.NONE &&
+            model.corner == PipPolicy.Kind.NONE
+        ) {
+            Toast.makeText(activity, "Play a video first.", Toast.LENGTH_SHORT).show()
+            return true
         }
         if (event.keyCode == KeyEvent.KEYCODE_BACK && model.focus == PipPolicy.Focus.CORNER) {
             return true

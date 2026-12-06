@@ -113,4 +113,27 @@ class WebViewDisplayPolicyTest {
         assertEquals(null, WebViewDisplayPolicy.extractOrigin("about:blank"))
         assertEquals(null, WebViewDisplayPolicy.extractOrigin(""))
     }
+
+    @Test
+    fun desktopViewport_skipsWhileFullscreenIsActive() {
+        val js = WebViewDisplayPolicy.desktopViewportJs()
+        assertTrue(js.contains("__csvtvInFullscreen"))
+        assertTrue(js.contains("document.fullscreenElement"))
+    }
+
+    @Test
+    fun fullscreenViewport_locksDeviceWidthAndRestoresOnExit() {
+        val enterJs = WebViewDisplayPolicy.fullscreenViewportJs()
+        assertTrue(enterJs.contains("__csvtvInFullscreen = true"))
+        assertTrue(enterJs.contains("width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0"))
+        assertTrue(enterJs.contains("100vw !important"))
+        assertTrue(enterJs.contains("100vh !important"))
+        assertTrue(enterJs.contains("object-fit: contain !important"))
+        assertTrue(enterJs.contains("__csvtv_fs_style"))
+
+        val exitJs = WebViewDisplayPolicy.exitFullscreenViewportJs()
+        assertTrue(exitJs.contains("__csvtvInFullscreen = false"))
+        assertTrue(exitJs.contains("__csvtv_fs_style"))
+        assertTrue(exitJs.contains("__csvtvSavedViewport"))
+    }
 }

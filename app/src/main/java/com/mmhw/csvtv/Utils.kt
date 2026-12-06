@@ -660,7 +660,7 @@ object Utils {
 
                     // Get current version name
                     val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
-                    val currentVersionName = packageInfo.versionName ?: "1.2.1"
+                    val currentVersionName = packageInfo.versionName ?: "1.2.4"
 
                     val releaseTitle = json.optString("name", "").ifBlank { "v$latestVersionName" }
                     val releaseNotes = json.optString("body", "").trim().ifBlank { null }
