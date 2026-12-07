@@ -129,11 +129,19 @@ class WebViewDisplayPolicyTest {
         assertTrue(enterJs.contains("100vw !important"))
         assertTrue(enterJs.contains("100vh !important"))
         assertTrue(enterJs.contains("object-fit: contain !important"))
+        assertTrue(enterJs.contains("data-csvtv-fs-wrap"))
         assertTrue(enterJs.contains("__csvtv_fs_style"))
+        assertTrue(enterJs.contains("visualViewport.scale"))
+
+        val hookJs = WebViewDisplayPolicy.fullscreenHookJs()
+        assertTrue(hookJs.contains("__csvtvFsHookBound"))
+        assertTrue(hookJs.contains("fullscreenchange"))
+        assertTrue(hookJs.contains("webkitfullscreenchange"))
 
         val exitJs = WebViewDisplayPolicy.exitFullscreenViewportJs()
         assertTrue(exitJs.contains("__csvtvInFullscreen = false"))
         assertTrue(exitJs.contains("__csvtv_fs_style"))
+        assertTrue(exitJs.contains("data-csvtv-fs-wrap"))
         assertTrue(exitJs.contains("__csvtvSavedViewport"))
     }
 }

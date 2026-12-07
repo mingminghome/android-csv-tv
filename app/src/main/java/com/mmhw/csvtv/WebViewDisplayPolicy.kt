@@ -97,73 +97,159 @@ object WebViewDisplayPolicy {
         })();
     """.trimIndent()
 
+    private const val FULLSCREEN_VIEWPORT_CONTENT =
+        "width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+
+    private const val FULLSCREEN_CSS =
+        "html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }" +
+        ":fullscreen, :-webkit-full-screen {" +
+        "  position: fixed !important; top: 0 !important; left: 0 !important;" +
+        "  right: 0 !important; bottom: 0 !important;" +
+        "  width: 100vw !important; height: 100vh !important;" +
+        "  max-width: 100vw !important; max-height: 100vh !important;" +
+        "  min-width: 100vw !important; min-height: 100vh !important;" +
+        "  margin: 0 !important; padding: 0 !important; border: 0 !important;" +
+        "  transform: none !important; zoom: 1 !important;" +
+        "  background: #000 !important; box-sizing: border-box !important;" +
+        "}" +
+        "[data-csvtv-fs-wrap=\"1\"] {" +
+        "  width: 100% !important; height: 100% !important;" +
+        "  max-width: 100% !important; max-height: 100% !important;" +
+        "  min-width: 0 !important; min-height: 0 !important;" +
+        "  margin: 0 !important; padding: 0 !important;" +
+        "  top: 0 !important; left: 0 !important; transform: none !important;" +
+        "}" +
+        ":fullscreen video, :-webkit-full-screen video," +
+        "video:fullscreen, video:-webkit-full-screen {" +
+        "  width: 100% !important; height: 100% !important;" +
+        "  max-width: 100% !important; max-height: 100% !important;" +
+        "  object-fit: contain !important; margin: 0 !important;" +
+        "  padding: 0 !important; transform: none !important;" +
+        "}" +
+        ":fullscreen iframe, :-webkit-full-screen iframe," +
+        "iframe:fullscreen, iframe:-webkit-full-screen {" +
+        "  width: 100% !important; height: 100% !important;" +
+        "  max-width: 100% !important; max-height: 100% !important;" +
+        "  border: 0 !important; margin: 0 !important;" +
+        "  padding: 0 !important; transform: none !important;" +
+        "}"
+
+    private fun fullscreenApplyHelpersJs(): String = """
+        function __csvtvApplyFsStyle(doc) {
+            if (!doc) return;
+            var style = doc.getElementById('__csvtv_fs_style');
+            if (!style) {
+                style = doc.createElement('style');
+                style.id = '__csvtv_fs_style';
+                (doc.head || doc.documentElement).appendChild(style);
+            }
+            style.textContent = '$FULLSCREEN_CSS';
+            var fs = doc.fullscreenElement || doc.webkitFullscreenElement;
+            if (fs && fs.querySelector) {
+                var media = fs.querySelector('video') || fs.querySelector('iframe');
+                var node = media ? media.parentElement : null;
+                while (node && node !== fs && node !== doc.body && node !== doc.documentElement) {
+                    try { node.setAttribute('data-csvtv-fs-wrap', '1'); } catch (e) {}
+                    node = node.parentElement;
+                }
+            }
+            try {
+                var iframes = doc.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    try { __csvtvApplyFsStyle(iframes[i].contentDocument); } catch (e2) {}
+                }
+            } catch (e3) {}
+        }
+        function __csvtvRemoveFsStyle(doc) {
+            if (!doc) return;
+            var style = doc.getElementById('__csvtv_fs_style');
+            if (style && style.parentNode) {
+                style.parentNode.removeChild(style);
+            }
+            try {
+                var wrapped = doc.querySelectorAll('[data-csvtv-fs-wrap]');
+                for (var j = 0; j < wrapped.length; j++) {
+                    wrapped[j].removeAttribute('data-csvtv-fs-wrap');
+                }
+            } catch (e1) {}
+            try {
+                var iframes = doc.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    try { __csvtvRemoveFsStyle(iframes[i].contentDocument); } catch (e2) {}
+                }
+            } catch (e3) {}
+        }
+        function __csvtvEnterFsViewport() {
+            window.__csvtvInFullscreen = true;
+            var meta = document.querySelector('meta[name="viewport"]');
+            if (!meta) {
+                meta = document.createElement('meta');
+                meta.setAttribute('name', 'viewport');
+                (document.head || document.documentElement).appendChild(meta);
+            }
+            if (window.__csvtvSavedViewport === undefined) {
+                window.__csvtvSavedViewport = meta.getAttribute('content') || '';
+            }
+            if (meta.getAttribute('content') !== '$FULLSCREEN_VIEWPORT_CONTENT') {
+                meta.setAttribute('content', '$FULLSCREEN_VIEWPORT_CONTENT');
+            }
+            __csvtvApplyFsStyle(document);
+            try { window.scrollTo(0, 0); } catch (e4) {}
+            try { window.dispatchEvent(new Event('resize')); } catch (e5) {}
+        }
+        function __csvtvExitFsViewport() {
+            window.__csvtvInFullscreen = false;
+            __csvtvRemoveFsStyle(document);
+            if (window.__csvtvSavedViewport !== undefined) {
+                var meta = document.querySelector('meta[name="viewport"]');
+                if (meta && window.__csvtvSavedViewport) {
+                    meta.setAttribute('content', window.__csvtvSavedViewport);
+                }
+                delete window.__csvtvSavedViewport;
+            }
+            try { window.dispatchEvent(new Event('resize')); } catch (e4) {}
+        }
+    """.trimIndent()
+
+    /**
+     * Install capture-phase `fullscreenchange` listeners so the viewport locks to 1:1
+     * `device-width` synchronously on the renderer thread before the player measures
+     * dimensions or paints its first fullscreen frame.
+     */
+    fun fullscreenHookJs(): String = """
+        (function() {
+            try {
+                if (window.__csvtvFsHookBound) return;
+                window.__csvtvFsHookBound = true;
+                ${fullscreenApplyHelpersJs()}
+                function onFsChange() {
+                    if (document.fullscreenElement || document.webkitFullscreenElement) {
+                        __csvtvEnterFsViewport();
+                    } else if (window.__csvtvInFullscreen) {
+                        __csvtvExitFsViewport();
+                    }
+                }
+                document.addEventListener('fullscreenchange', onFsChange, true);
+                document.addEventListener('webkitfullscreenchange', onFsChange, true);
+            } catch (e) {}
+        })();
+    """.trimIndent()
+
     /**
      * Lock the page to a 1:1 device-width viewport while HTML5 fullscreen is active.
      * Desktop mode (`width=1280+` with overview zoom) shrinks fullscreen players into
      * the top-left corner of Android TV WebView's FullScreenView with black space around them.
+     * Returns the current `visualViewport.scale` so native code can snap zoom to 1.0 if needed.
      */
     fun fullscreenViewportJs(): String = """
         (function() {
             try {
-                window.__csvtvInFullscreen = true;
-                var meta = document.querySelector('meta[name="viewport"]');
-                if (!meta) {
-                    meta = document.createElement('meta');
-                    meta.setAttribute('name', 'viewport');
-                    (document.head || document.documentElement).appendChild(meta);
-                }
-                if (window.__csvtvSavedViewport === undefined) {
-                    window.__csvtvSavedViewport = meta.getAttribute('content') || '';
-                }
-                meta.setAttribute(
-                    'content',
-                    'width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover'
-                );
-                function injectStyle(doc) {
-                    if (!doc) return;
-                    var style = doc.getElementById('__csvtv_fs_style');
-                    if (!style) {
-                        style = doc.createElement('style');
-                        style.id = '__csvtv_fs_style';
-                        (doc.head || doc.documentElement).appendChild(style);
-                    }
-                    style.textContent =
-                        'html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }' +
-                        ':fullscreen, :-webkit-full-screen {' +
-                        '  position: fixed !important; top: 0 !important; left: 0 !important;' +
-                        '  right: 0 !important; bottom: 0 !important;' +
-                        '  width: 100vw !important; height: 100vh !important;' +
-                        '  max-width: 100vw !important; max-height: 100vh !important;' +
-                        '  min-width: 100vw !important; min-height: 100vh !important;' +
-                        '  margin: 0 !important; padding: 0 !important; border: 0 !important;' +
-                        '  transform: none !important; zoom: 1 !important;' +
-                        '  background: #000 !important; box-sizing: border-box !important;' +
-                        '}' +
-                        ':fullscreen video, :-webkit-full-screen video,' +
-                        'video:fullscreen, video:-webkit-full-screen {' +
-                        '  width: 100% !important; height: 100% !important;' +
-                        '  max-width: 100% !important; max-height: 100% !important;' +
-                        '  object-fit: contain !important; margin: 0 !important;' +
-                        '  padding: 0 !important; transform: none !important;' +
-                        '}' +
-                        ':fullscreen iframe, :-webkit-full-screen iframe,' +
-                        'iframe:fullscreen, iframe:-webkit-full-screen {' +
-                        '  width: 100% !important; height: 100% !important;' +
-                        '  max-width: 100% !important; max-height: 100% !important;' +
-                        '  border: 0 !important; margin: 0 !important;' +
-                        '  padding: 0 !important; transform: none !important;' +
-                        '}';
-                }
-                injectStyle(document);
-                try {
-                    var iframes = document.querySelectorAll('iframe');
-                    for (var i = 0; i < iframes.length; i++) {
-                        try { injectStyle(iframes[i].contentDocument); } catch (e2) {}
-                    }
-                } catch (e3) {}
-                try { window.scrollTo(0, 0); } catch (e4) {}
-                try { window.dispatchEvent(new Event('resize')); } catch (e5) {}
-            } catch (e) {}
+                ${fullscreenApplyHelpersJs()}
+                __csvtvEnterFsViewport();
+                return (window.visualViewport && window.visualViewport.scale) ? window.visualViewport.scale : 1;
+            } catch (e) {
+                return 1;
+            }
         })();
     """.trimIndent()
 
@@ -171,29 +257,8 @@ object WebViewDisplayPolicy {
     fun exitFullscreenViewportJs(): String = """
         (function() {
             try {
-                window.__csvtvInFullscreen = false;
-                function removeStyle(doc) {
-                    if (!doc) return;
-                    var style = doc.getElementById('__csvtv_fs_style');
-                    if (style && style.parentNode) {
-                        style.parentNode.removeChild(style);
-                    }
-                }
-                removeStyle(document);
-                try {
-                    var iframes = document.querySelectorAll('iframe');
-                    for (var i = 0; i < iframes.length; i++) {
-                        try { removeStyle(iframes[i].contentDocument); } catch (e2) {}
-                    }
-                } catch (e3) {}
-                if (window.__csvtvSavedViewport !== undefined) {
-                    var meta = document.querySelector('meta[name="viewport"]');
-                    if (meta && window.__csvtvSavedViewport) {
-                        meta.setAttribute('content', window.__csvtvSavedViewport);
-                    }
-                    delete window.__csvtvSavedViewport;
-                }
-                try { window.dispatchEvent(new Event('resize')); } catch (e4) {}
+                ${fullscreenApplyHelpersJs()}
+                __csvtvExitFsViewport();
             } catch (e) {}
         })();
     """.trimIndent()

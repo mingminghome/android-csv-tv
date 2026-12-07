@@ -90,6 +90,16 @@ class WebViewFragment : Fragment(), PipSurface {
     private var pageZoomMode = false
     private val zoomModeExpire = Runnable { pageZoomMode = false }
     private val jsHandler = Handler(Looper.getMainLooper())
+    private val fullscreenSyncRunnables = arrayOf(
+        Runnable { applyFullscreenViewportAndScale() },
+        Runnable { applyFullscreenViewportAndScale() },
+        Runnable { applyFullscreenViewportAndScale() }
+    )
+    private val fullscreenLayoutListener = View.OnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+        if (isInFullscreen && (r - l != or - ol || b - t != ob - ot)) {
+            scheduleFullscreenViewportSync()
+        }
+    }
     private var isOnChallengePage = false
     private var lastChallengeProbeAt = 0L
 
@@ -632,6 +642,10 @@ class WebViewFragment : Fragment(), PipSurface {
                 super.onPageStarted(view, url, favicon)
                 isLoading = true
                 isOnChallengePage = WebChallengePolicy.isChallengeUrl(url)
+                if (!isInFullscreen && ::webView.isInitialized && !isWebViewDestroyed) {
+                    webView.settings.useWideViewPort = true
+                    webView.settings.loadWithOverviewMode = true
+                }
                 if (!isOnChallengePage) {
                     injectLayoutViewport()
                 }
@@ -794,6 +808,13 @@ class WebViewFragment : Fragment(), PipSurface {
                 handleMainFrameLoadError(isMainFrame = true, description = description)
             }
 
+            override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+                super.onScaleChanged(view, oldScale, newScale)
+                if (isInFullscreen && isStageActive()) {
+                    enforceFullscreenNativeScale(newScale)
+                }
+            }
+
             @SuppressLint("WebViewClientOnReceivedSslError")
             override fun onReceivedSslError(view: WebView?, handler: android.webkit.SslErrorHandler?, error: android.net.http.SslError?) {
                 activity?.runOnUiThread {
@@ -875,15 +896,14 @@ class WebViewFragment : Fragment(), PipSurface {
                 view?.translationY = 0f
                 view?.setPadding(0, 0, 0, 0)
 
-                // Disable wide/overview desktop scaling while fullscreen is active so
-                // Chromium's FullScreenView renders at 1:1 device scale instead of
-                // shrinking the picture into the top-left corner on TV.
+                // Keep useWideViewPort = true so Blink honors our fullscreen meta viewport
+                // (`width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0`),
+                // while disabling overview shrink-to-fit.
                 if (::webView.isInitialized && !isWebViewDestroyed) {
                     try {
+                        webView.settings.useWideViewPort = true
                         webView.settings.loadWithOverviewMode = false
-                        webView.settings.useWideViewPort = false
                         webView.setInitialScale(0)
-                        webView.evaluateJavascript(WebViewDisplayPolicy.fullscreenViewportJs(), null)
                     } catch (_: Exception) {
                     }
                 }
@@ -913,19 +933,15 @@ class WebViewFragment : Fragment(), PipSurface {
                 fullscreenContainer.setOnKeyListener { _, keyCode, event ->
                     handleKeyEvent(keyCode, event)
                 }
+                fullscreenContainer.removeOnLayoutChangeListener(fullscreenLayoutListener)
+                fullscreenContainer.addOnLayoutChangeListener(fullscreenLayoutListener)
                 fullscreenContainer.requestLayout()
                 view?.requestLayout()
 
-                // Re-apply after FullScreenView finishes its first layout pass so players
-                // recalculate dimensions against the full TV display.
-                fullscreenContainer.post {
-                    if (isInFullscreen && ::webView.isInitialized && !isWebViewDestroyed) {
-                        try {
-                            webView.evaluateJavascript(WebViewDisplayPolicy.fullscreenViewportJs(), null)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
+                // Apply immediately and re-sync after FullScreenView layout and late player
+                // source/metadata sizing so reloads, fallbacks, and source switches always fill 1:1.
+                applyFullscreenViewportAndScale()
+                scheduleFullscreenViewportSync()
             }
 
             override fun onHideCustomView() {
@@ -983,9 +999,64 @@ class WebViewFragment : Fragment(), PipSurface {
         }
     }
 
+    private fun cancelFullscreenViewportSync() {
+        for (r in fullscreenSyncRunnables) {
+            jsHandler.removeCallbacks(r)
+        }
+    }
+
+    private fun scheduleFullscreenViewportSync() {
+        cancelFullscreenViewportSync()
+        if (!isInFullscreen || isWebViewDestroyed) return
+        if (::fullscreenContainer.isInitialized) {
+            fullscreenContainer.post { applyFullscreenViewportAndScale() }
+        }
+        jsHandler.postDelayed(fullscreenSyncRunnables[0], 150L)
+        jsHandler.postDelayed(fullscreenSyncRunnables[1], 450L)
+        jsHandler.postDelayed(fullscreenSyncRunnables[2], 900L)
+    }
+
+    private fun applyFullscreenViewportAndScale() {
+        if (!isInFullscreen || isWebViewDestroyed || !::webView.isInitialized || !isAdded) return
+        try {
+            webView.settings.useWideViewPort = true
+            webView.settings.loadWithOverviewMode = false
+            webView.evaluateJavascript(WebViewDisplayPolicy.fullscreenViewportJs()) { raw ->
+                if (!isInFullscreen || isWebViewDestroyed || !::webView.isInitialized || !isAdded) {
+                    return@evaluateJavascript
+                }
+                val jsScale = raw?.trim()?.toFloatOrNull()
+                if (jsScale != null && jsScale > 0.05f && kotlin.math.abs(jsScale - 1f) > 0.04f) {
+                    try {
+                        webView.zoomBy((1f / jsScale).coerceIn(0.25f, 4f))
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    enforceFullscreenNativeScale(webView.scale)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun enforceFullscreenNativeScale(currentScale: Float) {
+        if (!isInFullscreen || isWebViewDestroyed || !::webView.isInitialized || !isAdded) return
+        val targetScale = resources.displayMetrics.density
+        if (currentScale <= 0.05f || targetScale <= 0.05f) return
+        val ratio = targetScale / currentScale
+        if (kotlin.math.abs(ratio - 1f) > 0.04f) {
+            try {
+                webView.zoomBy(ratio.coerceIn(0.25f, 4f))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun hideCustomViewInternal() {
         if (customView == null) return
 
+        cancelFullscreenViewportSync()
         if (!hidingFullscreenOurselves) {
             // Site X / player chrome: same trap as Back if they re-request immediately.
             fullscreenGate.onUserExitedFullscreen()
@@ -1004,6 +1075,7 @@ class WebViewFragment : Fragment(), PipSurface {
         }
 
         if (::fullscreenContainer.isInitialized) {
+            fullscreenContainer.removeOnLayoutChangeListener(fullscreenLayoutListener)
             fullscreenContainer.visibility = View.GONE
             fullscreenContainer.setOnKeyListener(null)
             fullscreenContainer.removeView(customView)
@@ -1516,6 +1588,7 @@ class WebViewFragment : Fragment(), PipSurface {
             } catch (_: Exception) {
             }
         }
+        injectLayoutViewport()
         applyHtmlAudible(audible)
         if (!isBrowserCard) {
             if (!playedInNative) {
@@ -1661,6 +1734,7 @@ class WebViewFragment : Fragment(), PipSurface {
                 null
             )
         } else {
+            exitFullscreenIfNeeded(userInitiated = false)
             webView.reload()
         }
     }
@@ -1726,6 +1800,7 @@ class WebViewFragment : Fragment(), PipSurface {
         }
         try {
             webView.evaluateJavascript(js, null)
+            webView.evaluateJavascript(WebViewDisplayPolicy.fullscreenHookJs(), null)
         } catch (_: Exception) {
         }
     }
